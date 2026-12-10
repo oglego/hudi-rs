@@ -342,6 +342,19 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
 /// The row with the highest value across `ordering_fields` wins (ties: later
 /// occurrence), matching Java precombine; with no ordering fields the last
 /// occurrence wins.
+/// Compares rows on each ordering field in turn, until one differs.
+pub(super) fn compare_ordering(
+    comparators: &[arrow_ord::ord::DynComparator],
+    left: usize,
+    right: usize,
+) -> std::cmp::Ordering {
+    comparators
+        .iter()
+        .map(|compare| compare(left, right))
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
 pub(super) fn deduplicate_last_by_key(
     batch: &RecordBatch,
     keys: &[String],
@@ -372,12 +385,8 @@ pub(super) fn deduplicate_last_by_key(
                 winners.insert(key.clone(), index);
             }
             Some(&existing) => {
-                let keep_new = comparators
-                    .iter()
-                    .map(|cmp| cmp(index as usize, existing as usize))
-                    .find(|ordering| *ordering != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Greater)
-                    != std::cmp::Ordering::Less;
+                let keep_new =
+                    compare_ordering(&comparators, index as usize, existing as usize).is_ge();
                 if keep_new {
                     winners.insert(key.clone(), index);
                 }

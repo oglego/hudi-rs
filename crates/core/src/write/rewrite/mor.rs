@@ -854,9 +854,9 @@ pub(super) async fn moved_keys_rejected_by_event_time(
     if moved.is_empty() {
         return Ok(rejected);
     }
-    let Some(ordering_field) = ordering_fields.first() else {
+    if ordering_fields.is_empty() {
         return Ok(rejected);
-    };
+    }
     let incoming_keys = hoodie_keys_for_batch(&table.hudi_configs, incoming, None)?;
     let mut incoming_row_by_key = HashMap::new();
     for (row, key) in incoming_keys.into_iter().enumerate() {
@@ -878,17 +878,24 @@ pub(super) async fn moved_keys_rejected_by_event_time(
         }
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
         let wanted: HashSet<&String> = moved_keys.iter().collect();
-        let (Some(old_ordering), Some(new_ordering)) = (
-            nested_column(&old, ordering_field)?,
-            nested_column(incoming, ordering_field)?,
-        ) else {
+        let columns = ordering_fields
+            .iter()
+            .map(|field| Ok(nested_column(incoming, field)?.zip(nested_column(&old, field)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // Nothing to compare if either side lacks an ordering column.
+        let Some(columns) = columns.into_iter().collect::<Option<Vec<_>>>() else {
             continue;
         };
-        let cmp = arrow_ord::ord::make_comparator(
-            new_ordering.as_ref(),
-            old_ordering.as_ref(),
-            arrow_schema::SortOptions::default(),
-        )?;
+        let comparators = columns
+            .iter()
+            .map(|(new, old)| {
+                arrow_ord::ord::make_comparator(
+                    new.as_ref(),
+                    old.as_ref(),
+                    arrow_schema::SortOptions::default(),
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         for (old_row, old_key) in old_keys.iter().enumerate() {
             if !wanted.contains(old_key) {
                 continue;
@@ -896,7 +903,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
             let Some(&new_row) = incoming_row_by_key.get(old_key) else {
                 continue;
             };
-            if cmp(new_row, old_row) == std::cmp::Ordering::Less {
+            if compare_ordering(&comparators, new_row, old_row).is_lt() {
                 rejected.insert(old_key.clone());
             }
         }

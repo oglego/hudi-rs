@@ -1947,6 +1947,51 @@ mod tests {
         decoder.decode_delete_record_content(Cursor::new(buf), &HashMap::new())
     }
 
+    /// Version 1 must compare an `ArrayWrapper` delete on every ordering
+    /// field, here (9, 1).
+    #[test]
+    fn test_array_wrapper_delete_in_record_merger() -> Result<()> {
+        use crate::config::table::HudiTableConfig;
+        use crate::merge::record_merger::RecordMerger;
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("_hoodie_commit_time", DataType::Utf8, false),
+            arrow_schema::Field::new("_hoodie_commit_seqno", DataType::Utf8, false),
+            arrow_schema::Field::new("_hoodie_record_key", DataType::Utf8, false),
+            arrow_schema::Field::new("ts", DataType::Int64, false),
+            arrow_schema::Field::new("seq", DataType::Int64, false),
+        ]));
+        let surviving_rows = |ts: i64, seq: i64, orderings: Vec<AvroValue>| -> Result<usize> {
+            let deletes = orderings
+                .into_iter()
+                .map(|ordering| delete_record_with_ordering("k0", ordering))
+                .collect();
+            let mut batches = decode_delete_block(deletes)?;
+            let text = |v: &str| Arc::new(StringArray::from(vec![v])) as ArrayRef;
+            let long = |v: i64| Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+            // The block has no instant header, so its commit time "" sorts
+            // before the row's: only the ordering values can delete the row.
+            batches.push_data_batch(RecordBatch::try_new(
+                schema.clone(),
+                vec![text("001"), text("001_0"), text("k0"), long(ts), long(seq)],
+            )?);
+            let configs = HudiConfigs::new([(HudiTableConfig::OrderingFields, "ts,seq")]);
+            let merger = RecordMerger::new(schema.clone(), Arc::new(configs));
+            Ok(merger.merge_record_batches(batches)?.num_rows())
+        };
+
+        assert_eq!(surviving_rows(5, 0, vec![array_wrapper()])?, 0);
+        assert_eq!(surviving_rows(9, 0, vec![array_wrapper()])?, 0);
+        assert_eq!(surviving_rows(9, 2, vec![array_wrapper()])?, 1);
+        assert_eq!(surviving_rows(10, 0, vec![array_wrapper()])?, 1);
+        // Mixed with a scalar delete in the same block.
+        assert_eq!(
+            surviving_rows(5, 0, vec![long_wrapper(1), array_wrapper()])?,
+            0
+        );
+        Ok(())
+    }
+
     fn ordering_column(batches: &RecordBatches) -> ArrayRef {
         batches.delete_batches[0].0.column(2).clone()
     }

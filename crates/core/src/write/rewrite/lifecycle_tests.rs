@@ -280,6 +280,239 @@ async fn test_rejected_move_keeps_rli_partition() {
     );
 }
 
+/// A tied first ordering field must be resolved by the next field before a
+/// cross-partition move is accepted or rejected.
+#[tokio::test]
+async fn test_rejected_move_uses_all_ordering_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts", "seq"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch_with_seq(&[("a", "sf", 5, "b", 100)])])
+        .await
+        .unwrap();
+    // `ts` ties, but the lower `seq` makes this incoming move stale.
+    table
+        .upsert([batch_with_seq(&[("a", "nyc", 5, "a", 333)])])
+        .await
+        .unwrap();
+    table.reload_timeline_for_write().await.unwrap();
+    let key = crate::index::HoodieKey {
+        record_key: "a".to_string(),
+        partition_path: "city=nyc".to_string(),
+    };
+    use crate::index::HoodieIndex;
+    let locations = crate::index::for_table(&table)
+        .tag_location(&table, std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    let location = locations
+        .get(&key)
+        .and_then(Option::as_ref)
+        .expect("key must stay indexed");
+    assert_eq!(location.partition_path, "city=sf");
+}
+
+#[tokio::test]
+async fn test_mor_multiple_ordering_fields_upsert_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts", "seq"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch_with_seq(&[
+            ("a", "sf", 5, "b", 1),
+            ("b", "sf", 5, "b", 2),
+            ("c", "sf", 5, "b", 3),
+        ])])
+        .await
+        .unwrap();
+    // `ts` ties throughout: `a` is stale on `seq`, `b` is newer.
+    table
+        .upsert([batch_with_seq(&[
+            ("a", "sf", 5, "a", 10),
+            ("b", "sf", 5, "c", 20),
+        ])])
+        .await
+        .unwrap();
+    table.delete("id = 'c'").await.unwrap();
+
+    for version in ["1", "2"] {
+        let options = ReadOptions::new().with_hudi_option(
+            crate::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
+            version,
+        );
+        assert_eq!(
+            read_values(&table, &options).await,
+            vec![1, 20],
+            "reader version {version}"
+        );
+    }
+}
+
+/// Rows for key `k` in `sf`, ordering fields (ts, seq), with a nullable `seq`.
+fn batch_null_seq(rows: &[(i64, Option<&str>, i64)]) -> RecordBatch {
+    batch_null_seq_as(
+        DataType::Utf8,
+        Arc::new(StringArray::from(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        )),
+        rows,
+    )
+}
+
+/// Same rows with a numeric `seq`, where a NULL could coerce to 0.
+fn batch_null_int_seq(rows: &[(i64, Option<i64>, i64)]) -> RecordBatch {
+    let seq: Vec<(i64, Option<&str>, i64)> = rows.iter().map(|r| (r.0, None, r.2)).collect();
+    batch_null_seq_as(
+        DataType::Int64,
+        Arc::new(Int64Array::from(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        )),
+        &seq,
+    )
+}
+
+fn batch_null_seq_as(
+    seq_type: DataType,
+    seq: ArrayRef,
+    rows: &[(i64, Option<&str>, i64)],
+) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("seq", seq_type, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["k"; rows.len()])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["sf"; rows.len()])),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            )),
+            seq,
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+async fn null_seq_table(table_type: TableTypeValue) -> (tempfile::TempDir, Table) {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts", "seq"])
+        .create()
+        .await
+        .unwrap();
+    (dir, table)
+}
+
+async fn read_values(table: &Table, options: &ReadOptions) -> Vec<i64> {
+    let mut values = Vec::new();
+    for batch in table.read(options).await.unwrap() {
+        let column = batch.column_by_name("v").unwrap();
+        values.extend(
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    values.sort_unstable();
+    values
+}
+
+/// Runs `first` then `second` across MOR (v1/v2) and COW, plus `combined` in a
+/// single COW upsert, returning `(mor_v1, mor_v2, cow_read, dedup_read)`.
+async fn run_null_seq_paths(
+    first: RecordBatch,
+    second: RecordBatch,
+    combined: RecordBatch,
+) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+    let reader_version = |version: &str| {
+        ReadOptions::new().with_hudi_option(
+            crate::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
+            version,
+        )
+    };
+    let (_dir, mut mor) = null_seq_table(TableTypeValue::MergeOnRead).await;
+    mor.append([first.clone()]).await.unwrap();
+    mor.upsert([second.clone()]).await.unwrap();
+    let mor_v1 = read_values(&mor, &reader_version("1")).await;
+    let mor_v2 = read_values(&mor, &reader_version("2")).await;
+
+    let (_dir2, mut cow) = null_seq_table(TableTypeValue::CopyOnWrite).await;
+    cow.append([first]).await.unwrap();
+    cow.upsert([second]).await.unwrap();
+    let cow_read = read_values(&cow, &ReadOptions::new()).await;
+
+    let (_dir3, mut dedup) = null_seq_table(TableTypeValue::CopyOnWrite).await;
+    dedup.upsert([combined]).await.unwrap();
+    let dedup_read = read_values(&dedup, &ReadOptions::new()).await;
+
+    (mor_v1, mor_v2, cow_read, dedup_read)
+}
+
+/// Documents how a NULL in a later ordering field is resolved on each path.
+/// `ts` ties, the older row has seq = "a" (v = 1), the newer has seq = NULL
+/// (v = 2).
+#[tokio::test]
+async fn test_null_later_ordering_field_across_paths() {
+    let (mor_v1, mor_v2, cow_read, dedup_read) = run_null_seq_paths(
+        batch_null_seq(&[(5, Some("a"), 1)]),
+        batch_null_seq(&[(5, None, 2)]),
+        batch_null_seq(&[(5, Some("a"), 1), (5, None, 2)]),
+    )
+    .await;
+
+    // A null sorts below any string on every path.
+    assert_eq!(mor_v1, vec![1], "MOR, reader v1");
+    assert_eq!(mor_v2, vec![1], "MOR, reader v2");
+    assert_eq!(cow_read, vec![1], "COW merge");
+    assert_eq!(dedup_read, vec![1], "write-side dedup");
+}
+
+/// Pins a known difference between the paths: the file group reader v2
+/// coerces a null ordering value to the default 0 (as Java does), so it ranks
+/// above -1, while reader v1, the COW merge and the write-side dedup sort a
+/// null lowest. Update this test once the intended semantics are settled.
+#[tokio::test]
+async fn test_null_numeric_ordering_field_across_paths() {
+    let (mor_v1, mor_v2, cow_read, dedup_read) = run_null_seq_paths(
+        batch_null_int_seq(&[(5, Some(-1), 1)]),
+        batch_null_int_seq(&[(5, None, 2)]),
+        batch_null_int_seq(&[(5, Some(-1), 1), (5, None, 2)]),
+    )
+    .await;
+
+    assert_eq!(mor_v1, vec![1], "MOR, reader v1: null sorts lowest");
+    assert_eq!(mor_v2, vec![2], "MOR, reader v2: null coerces to 0");
+    assert_eq!(cow_read, vec![1], "COW merge: null sorts lowest");
+    assert_eq!(dedup_read, vec![1], "write-side dedup: null sorts lowest");
+}
+
 /// Overwrite and dynamic partition overwrite must replace log-only MOR
 /// file groups too: their ids must land in partitionToReplaceFileIds or
 /// the old rows outlive the overwrite.
@@ -355,6 +588,37 @@ fn batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
             )),
             Arc::new(Int64Array::from(
                 rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+fn batch_with_seq(rows: &[(&str, &str, i64, &str, i64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("seq", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.4).collect::<Vec<_>>(),
             )),
         ],
     )

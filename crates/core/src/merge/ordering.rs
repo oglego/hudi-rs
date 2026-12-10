@@ -20,7 +20,8 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::record::{
-    extract_commit_time_ordering_values, extract_event_time_ordering_values, extract_record_keys,
+    event_time_ordering_columns, extract_commit_time_ordering_values,
+    extract_event_time_ordering_values, extract_record_keys,
 };
 use arrow_array::{
     Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array,
@@ -36,10 +37,20 @@ pub struct MaxOrderingInfo {
     event_time_ordering: OwnedRow,
     commit_time_ordering: OwnedRow,
     is_event_time_zero: bool,
+    /// With several ordering fields, the latest delete that has no comparable
+    /// value and so applies by commit time.
+    natural_commit_time: Option<OwnedRow>,
 }
 
 impl MaxOrderingInfo {
     pub fn is_greater_than(&self, event_time: Row, commit_time: Row) -> bool {
+        if self
+            .natural_commit_time
+            .as_ref()
+            .is_some_and(|natural| natural.row() > commit_time)
+        {
+            return true;
+        }
         if self.is_event_time_zero {
             self.commit_time_ordering.row() > commit_time
         } else {
@@ -62,25 +73,39 @@ pub fn process_batch_for_max_orderings(
         return Ok(());
     }
 
+    // `event_time_converter` must cover every ordering field.
     let ordering_fields: Vec<String> = hudi_configs.get(HudiTableConfig::OrderingFields)?.into();
-    let ordering_field = ordering_fields.first().ok_or_else(|| {
-        crate::error::CoreError::Config(crate::config::error::ConfigError::NotFound(
-            HudiTableConfig::OrderingFields.as_ref().to_string(),
-        ))
-    })?;
+    if ordering_fields.is_empty() {
+        return Err(crate::error::CoreError::Config(
+            crate::config::error::ConfigError::NotFound(
+                HudiTableConfig::OrderingFields.as_ref().to_string(),
+            ),
+        ));
+    }
+    let is_composite = ordering_fields.len() > 1;
+    let ordering_columns = event_time_ordering_columns(batch, &ordering_fields)?;
 
     let keys = extract_record_keys(key_converter, batch)?;
     let event_times =
-        extract_event_time_ordering_values(event_time_converter, batch, ordering_field)?;
+        extract_event_time_ordering_values(event_time_converter, batch, &ordering_fields)?;
     let commit_times = extract_commit_time_ordering_values(commit_time_converter, batch)?;
     for i in 0..batch.num_rows() {
         let key = keys.row(i).owned();
         let event_time = event_times.row(i).owned();
         let commit_time = commit_times.row(i).owned();
-        let is_event_time_zero = is_event_time_zero(event_time.row(), event_time_converter)?;
+        // A composite delete without a comparable value has null columns (see
+        // `transform_composite_delete_record_batch`).
+        let is_natural = is_composite && ordering_columns.iter().any(|c| c.is_null(i));
+        let natural_commit_time = is_natural.then(|| commit_time.clone());
+        let is_event_time_zero =
+            !is_composite && is_event_time_zero(event_time.row(), event_time_converter)?;
 
         match max_ordering.get_mut(&key) {
             Some(info) => {
+                // `None` sorts below every `Some`.
+                if natural_commit_time > info.natural_commit_time {
+                    info.natural_commit_time = natural_commit_time;
+                }
                 if event_time > info.event_time_ordering {
                     info.event_time_ordering = event_time;
                     info.is_event_time_zero = is_event_time_zero;
@@ -96,6 +121,7 @@ pub fn process_batch_for_max_orderings(
                         event_time_ordering: event_time,
                         commit_time_ordering: commit_time,
                         is_event_time_zero,
+                        natural_commit_time,
                     },
                 );
             }
@@ -371,6 +397,7 @@ mod tests {
             event_time_ordering: event_times.row(1).owned(), // 200
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: false,
+            natural_commit_time: None,
         };
 
         // Test: the info's event time is larger
@@ -405,6 +432,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(), // 0
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: true,
+            natural_commit_time: None,
         };
 
         // When event time is zero, only commit time matters
@@ -692,6 +720,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(),
             commit_time_ordering: commit_times.row(0).owned(),
             is_event_time_zero: false,
+            natural_commit_time: None,
         };
 
         let cloned = original.clone();

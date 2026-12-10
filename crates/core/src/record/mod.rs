@@ -28,15 +28,23 @@ pub fn create_record_key_converter(schema: SchemaRef) -> Result<RowConverter> {
     create_row_converter(schema, [MetaField::RecordKey.as_ref()])
 }
 
-/// `ordering_field` is a top-level name or a dotted path to a nested field.
-pub fn create_event_time_ordering_converter(
+/// Each of `ordering_fields` is a top-level name or a dotted path to a nested
+/// field. The converter has one sort field per ordering field, in order, so the
+/// rows it produces compare lexicographically across all of them.
+pub fn create_event_time_ordering_converter<S: AsRef<str>>(
     schema: SchemaRef,
-    ordering_field: &str,
+    ordering_fields: &[S],
 ) -> Result<RowConverter> {
-    let field = nested_field(schema.fields(), ordering_field)
-        .ok_or_else(|| CoreError::Schema(format!("Column {ordering_field} not found")))?;
-    RowConverter::new(vec![SortField::new(field.data_type().clone())])
-        .map_err(CoreError::ArrowError)
+    let sort_fields = ordering_fields
+        .iter()
+        .map(|name| {
+            let name = name.as_ref();
+            nested_field(schema.fields(), name)
+                .map(|f| SortField::new(f.data_type().clone()))
+                .ok_or_else(|| CoreError::Schema(format!("Column {name} not found")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RowConverter::new(sort_fields).map_err(CoreError::ArrowError)
 }
 
 /// The column of `ordering_field`, a top-level name or a dotted path to a
@@ -57,14 +65,25 @@ pub fn extract_record_keys(converter: &RowConverter, batch: &RecordBatch) -> Res
         .map_err(CoreError::ArrowError)
 }
 
-pub fn extract_event_time_ordering_values(
+/// The columns of `ordering_fields`, in order.
+pub fn event_time_ordering_columns<S: AsRef<str>>(
+    batch: &RecordBatch,
+    ordering_fields: &[S],
+) -> Result<Vec<ArrayRef>> {
+    ordering_fields
+        .iter()
+        .map(|name| event_time_ordering_column(batch, name.as_ref()))
+        .collect()
+}
+
+pub fn extract_event_time_ordering_values<S: AsRef<str>>(
     converter: &RowConverter,
     batch: &RecordBatch,
-    ordering_field: &str,
+    ordering_fields: &[S],
 ) -> Result<Rows> {
-    let ordering_column = event_time_ordering_column(batch, ordering_field)?;
+    let ordering_columns = event_time_ordering_columns(batch, ordering_fields)?;
     converter
-        .convert_columns(&[ordering_column])
+        .convert_columns(&ordering_columns)
         .map_err(CoreError::ArrowError)
 }
 
@@ -76,4 +95,47 @@ pub fn extract_commit_time_ordering_values(
     converter
         .convert_columns(&ordering_columns)
         .map_err(CoreError::ArrowError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    fn batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int32, false),
+            Field::new("seq", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 2])),
+                Arc::new(StringArray::from(vec!["b", "a", "a"])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_multi_field_event_time_rows_compare_lexicographically() {
+        let batch = batch();
+        let fields = vec!["ts".to_string(), "seq".to_string()];
+        let converter = create_event_time_ordering_converter(batch.schema(), &fields).unwrap();
+        let rows = extract_event_time_ordering_values(&converter, &batch, &fields).unwrap();
+        // (1,"a") < (1,"b") < (2,"a"): ties on `ts` break on `seq`.
+        assert!(rows.row(1) < rows.row(0));
+        assert!(rows.row(0) < rows.row(2));
+    }
+
+    #[test]
+    fn test_event_time_converter_reports_missing_field() {
+        let batch = batch();
+        let err = create_event_time_ordering_converter(batch.schema(), &["ts", "nope"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nope"), "{err}");
+    }
 }

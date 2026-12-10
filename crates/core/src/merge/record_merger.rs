@@ -29,7 +29,7 @@ use crate::merge::ordering::{MaxOrderingInfo, process_batch_for_max_orderings};
 use crate::metadata::meta_field::MetaField;
 use crate::record::{
     create_commit_time_ordering_converter, create_event_time_ordering_converter,
-    create_record_key_converter, event_time_ordering_column, extract_commit_time_ordering_values,
+    create_record_key_converter, event_time_ordering_columns, extract_commit_time_ordering_values,
     extract_event_time_ordering_values, extract_record_keys,
 };
 use crate::util::arrow::ColumnAsArray;
@@ -100,20 +100,26 @@ impl RecordMerger {
                     .map(Into::into)
                     .unwrap_or_default();
                 let commit_time_field = MetaField::CommitTime.as_ref().to_string();
-                let ordering_field = ordering_fields
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or(commit_time_field.as_str());
+                // All ordering fields participate, compared lexicographically.
+                let ordering_fields = if ordering_fields.is_empty() {
+                    vec![commit_time_field]
+                } else {
+                    ordering_fields
+                };
                 let key_array = data_batch.get_array(MetaField::RecordKey.as_ref())?;
-                let ordering_array = event_time_ordering_column(&data_batch, ordering_field)?;
+                let ordering_arrays = event_time_ordering_columns(&data_batch, &ordering_fields)?;
                 let commit_seqno_array = data_batch.get_array(MetaField::CommitSeqno.as_ref())?;
-                let desc_indices =
-                    lexsort_to_indices(&[key_array, ordering_array, commit_seqno_array], true);
+                let mut sort_arrays = Vec::with_capacity(ordering_arrays.len() + 2);
+                sort_arrays.push(key_array);
+                sort_arrays.extend(ordering_arrays);
+                sort_arrays.push(commit_seqno_array);
+                let desc_indices = lexsort_to_indices(&sort_arrays, true);
 
                 // Create shared converters for record keys and ordering values
                 let key_converter = create_record_key_converter(data_batch.schema())?;
+                // Deletes are compared on every ordering field too.
                 let event_time_converter =
-                    create_event_time_ordering_converter(data_batch.schema(), ordering_field)?;
+                    create_event_time_ordering_converter(data_batch.schema(), &ordering_fields)?;
                 let commit_time_converter =
                     create_commit_time_ordering_converter(data_batch.schema())?;
 
@@ -146,7 +152,7 @@ impl RecordMerger {
                 let event_times = extract_event_time_ordering_values(
                     &event_time_converter,
                     &data_batch,
-                    ordering_field,
+                    &ordering_fields,
                 )?;
                 let commit_times =
                     extract_commit_time_ordering_values(&commit_time_converter, &data_batch)?;
@@ -513,5 +519,193 @@ mod tests {
             vec!["k1".to_string(), "k2".to_string()],
             "k1 was deleted, yet it is still in the output"
         );
+    }
+
+    fn create_multi_ordering_schema() -> SchemaRef {
+        create_schema(vec![
+            (MetaField::CommitTime.as_ref(), DataType::Utf8, false),
+            (MetaField::CommitSeqno.as_ref(), DataType::Utf8, false),
+            (MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            ("ts", DataType::Int32, false),
+            ("seq", DataType::Utf8, false),
+            ("value", DataType::Int32, false),
+        ])
+    }
+
+    /// (key, ts, seq, value), all committed at `commit`.
+    fn multi_ordering_batch(commit: &str, rows: &[(&str, i32, &str, i32)]) -> RecordBatch {
+        let n = rows.len();
+        RecordBatch::try_new(
+            create_multi_ordering_schema(),
+            vec![
+                Arc::new(StringArray::from(vec![commit; n])),
+                Arc::new(StringArray::from(
+                    (0..n).map(|i| format!("{commit}_{i}")).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn merged_key_values(batch: &RecordBatch) -> Vec<(String, i32)> {
+        let keys = batch
+            .column_by_name(MetaField::RecordKey.as_ref())
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let mut out: Vec<_> = (0..batch.num_rows())
+            .map(|i| (keys.value(i).to_string(), values.value(i)))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn multi_ordering_merger(fields: &str) -> RecordMerger {
+        let configs = create_configs("OVERWRITE_WITH_LATEST", true, Some(fields));
+        RecordMerger::new(create_multi_ordering_schema(), Arc::new(configs))
+    }
+
+    #[test]
+    fn test_merge_records_multiple_ordering_fields() {
+        // k1: ts ties at 5, so `seq` decides ("b" > "a"), even though the row
+        //     with the larger `seq` has the lower `value`.
+        // k2: the larger `ts` wins regardless of `seq`.
+        let batch = multi_ordering_batch(
+            "c1",
+            &[
+                ("k1", 5, "a", 10),
+                ("k1", 5, "b", 20),
+                ("k2", 6, "a", 30),
+                ("k2", 5, "z", 40),
+            ],
+        );
+        let merged = multi_ordering_merger("ts,seq")
+            .merge_record_batches(RecordBatches::new_with_data_batches([batch]))
+            .unwrap();
+        assert_eq!(
+            merged_key_values(&merged),
+            vec![("k1".to_string(), 20), ("k2".to_string(), 30)]
+        );
+    }
+
+    #[test]
+    fn test_merge_records_full_ordering_tie_falls_back_to_commit() {
+        let batches = RecordBatches::new_with_data_batches([
+            multi_ordering_batch("c1", &[("k1", 5, "a", 10)]),
+            multi_ordering_batch("c2", &[("k1", 5, "a", 20)]),
+        ]);
+
+        let merged = multi_ordering_merger("ts,seq")
+            .merge_record_batches(batches)
+            .unwrap();
+        assert_eq!(merged_key_values(&merged), vec![("k1".to_string(), 20)]);
+    }
+
+    #[test]
+    fn test_merge_records_later_ordering_field_breaks_tie_across_commits() {
+        let batches = RecordBatches::new_with_data_batches([
+            multi_ordering_batch("c1", &[("k1", 5, "b", 10)]),
+            multi_ordering_batch("c2", &[("k1", 5, "a", 20)]),
+        ]);
+
+        let merged = multi_ordering_merger("ts,seq")
+            .merge_record_batches(batches)
+            .unwrap();
+        assert_eq!(merged_key_values(&merged), vec![("k1".to_string(), 10)]);
+    }
+
+    #[test]
+    fn test_merge_records_single_field_ignores_later_fields() {
+        let rows = [("k1", 5, "b", 10), ("k1", 5, "a", 20)];
+        let merge = |fields| {
+            let batches = RecordBatches::new_with_data_batches([multi_ordering_batch("c1", &rows)]);
+            let merged = multi_ordering_merger(fields)
+                .merge_record_batches(batches)
+                .unwrap();
+            merged_key_values(&merged)
+        };
+        // The tie on `ts` falls to the sequence number: last written wins.
+        assert_eq!(merge("ts"), vec![("k1".to_string(), 20)]);
+        // With `seq` configured, "b" beats "a" regardless of write order.
+        assert_eq!(merge("ts,seq"), vec![("k1".to_string(), 10)]);
+    }
+
+    #[test]
+    fn test_merge_records_null_in_later_ordering_field_sorts_lowest() {
+        let schema = create_schema(vec![
+            (MetaField::CommitTime.as_ref(), DataType::Utf8, false),
+            (MetaField::CommitSeqno.as_ref(), DataType::Utf8, false),
+            (MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            ("ts", DataType::Int32, false),
+            ("seq", DataType::Utf8, true),
+            ("value", DataType::Int32, false),
+        ]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["c1", "c1"])),
+                Arc::new(StringArray::from(vec!["c1_0", "c1_1"])),
+                Arc::new(StringArray::from(vec!["k1", "k1"])),
+                Arc::new(Int32Array::from(vec![5, 5])),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let configs = create_configs("OVERWRITE_WITH_LATEST", true, Some("ts,seq"));
+        let merged = RecordMerger::new(schema, Arc::new(configs))
+            .merge_record_batches(RecordBatches::new_with_data_batches([batch]))
+            .unwrap();
+        assert_eq!(merged_key_values(&merged), vec![("k1".to_string(), 10)]);
+    }
+
+    /// A scalar `orderingVal` cannot be compared with a composite one, so the
+    /// delete applies by commit time, as in file group reader version 2.
+    #[test]
+    fn test_multiple_ordering_fields_scalar_delete_applies_by_commit_time() {
+        let data = multi_ordering_batch("c1", &[("k1", 7, "a", 10), ("k2", 7, "a", 20)]);
+        let mut batches = RecordBatches::new_with_data_batches([data]);
+        let delete = |key: &str| {
+            let schema = create_schema(vec![
+                ("recordKey", DataType::Utf8, false),
+                ("partitionPath", DataType::Utf8, true),
+                ("orderingVal", DataType::Int32, true),
+            ]);
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec![key])),
+                    Arc::new(StringArray::from(vec![""])),
+                    Arc::new(Int32Array::from(vec![6])),
+                ],
+            )
+            .unwrap()
+        };
+        batches.push_delete_batch(delete("k1"), "c2".to_string());
+        batches.push_delete_batch(delete("k2"), "c0".to_string());
+
+        let merged = multi_ordering_merger("ts,seq")
+            .merge_record_batches(batches)
+            .unwrap();
+        assert_eq!(merged_key_values(&merged), vec![("k2".to_string(), 20)]);
     }
 }
