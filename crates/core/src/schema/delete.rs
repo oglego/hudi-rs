@@ -21,7 +21,11 @@ use crate::error::Result;
 use crate::metadata::meta_field::MetaField;
 use apache_avro::schema::Schema as AvroSchema;
 use apache_avro::types::Value as AvroValue;
-use arrow_array::{RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, ListArray, RecordBatch, StringArray, StructArray, UnionArray, new_empty_array,
+    new_null_array,
+};
+use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use once_cell::sync::Lazy;
 use serde_json::Value as JsonValue;
@@ -198,6 +202,115 @@ pub fn avro_schema_for_delete_record_list() -> Result<&'static AvroSchema> {
     DELETE_RECORD_LIST_AVRO_SCHEMA
         .as_ref()
         .map_err(|e| CoreError::Schema(e.to_string()))
+}
+
+/// Like [`transform_delete_record_batch`] for a table with several ordering
+/// fields: `orderingVal` becomes one column per field, typed as the data column.
+///
+/// Only an `ArrayWrapper` value can be compared field by field. Any other value
+/// (null, a scalar, or an array with a null element) leaves every column of the
+/// row null, which the merge treats as ordering by commit time.
+pub(crate) fn transform_composite_delete_record_batch(
+    batch: &RecordBatch,
+    commit_time: &str,
+    ordering_fields: &[(String, DataType)],
+) -> Result<RecordBatch> {
+    let num_rows = batch.num_rows();
+    let ordering = batch.column(2);
+    let mut values: Vec<Vec<ArrayRef>> = vec![Vec::with_capacity(num_rows); ordering_fields.len()];
+    for row in 0..num_rows {
+        let components = array_wrapper_components(ordering, row, ordering_fields.len())?;
+        for (i, (_, data_type)) in ordering_fields.iter().enumerate() {
+            let value = match &components {
+                // A failed cast must not become a null, which would change
+                // how the delete merges.
+                Some(components) => cast_with_options(
+                    &components[i],
+                    data_type,
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?,
+                None => new_null_array(data_type, 1),
+            };
+            values[i].push(value);
+        }
+    }
+
+    let mut fields = vec![
+        Field::new(MetaField::CommitTime.as_ref(), DataType::Utf8, true),
+        Field::new(MetaField::RecordKey.as_ref(), DataType::Utf8, true),
+        Field::new(MetaField::PartitionPath.as_ref(), DataType::Utf8, true),
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![commit_time; num_rows])),
+        batch.column(0).clone(),
+        batch.column(1).clone(),
+    ];
+    for ((name, data_type), values) in ordering_fields.iter().zip(values) {
+        fields.push(Field::new(name, data_type.clone(), true));
+        columns.push(if values.is_empty() {
+            new_empty_array(data_type)
+        } else {
+            let values: Vec<&dyn Array> = values.iter().map(|v| v.as_ref()).collect();
+            arrow_select::concat::concat(&values)?
+        });
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(CoreError::ArrowError)
+}
+
+/// The elements of the `ArrayWrapper` at `row`, each as a length-1 array, or
+/// `None` if the row holds no complete composite value.
+fn array_wrapper_components(
+    ordering: &ArrayRef,
+    row: usize,
+    expected: usize,
+) -> Result<Option<Vec<ArrayRef>>> {
+    // A block without any `ArrayWrapper` is unwrapped to a scalar column.
+    let Some(union) = ordering.as_any().downcast_ref::<UnionArray>() else {
+        return Ok(None);
+    };
+    let variant = union.value(row);
+    let Some(wrapped) = variant
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .and_then(|s| s.column_by_name("wrappedValues"))
+    else {
+        return Ok(None);
+    };
+    let invalid = || CoreError::Schema("Invalid ArrayWrapper in delete record".to_string());
+    let list = wrapped
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(invalid)?;
+    if list.is_null(0) {
+        return Ok(None);
+    }
+    let elements = list.value(0);
+    let elements = elements
+        .as_any()
+        .downcast_ref::<UnionArray>()
+        .ok_or_else(invalid)?;
+    if elements.len() != expected {
+        return Err(CoreError::Schema(format!(
+            "Delete record has {} ordering values, the table has {expected} ordering fields",
+            elements.len()
+        )));
+    }
+    let mut components = Vec::with_capacity(expected);
+    for i in 0..elements.len() {
+        let element = elements.value(i);
+        let value = element
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .and_then(|s| s.column_by_name("value"));
+        match value {
+            Some(value) if value.logical_null_count() == 0 => components.push(value.clone()),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(components))
 }
 
 /// Transforms a RecordBatch representing delete records into a new RecordBatch

@@ -57,6 +57,7 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
+pub(crate) use rewrite::ensure_ordering_fields_present;
 pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,

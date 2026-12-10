@@ -84,6 +84,7 @@ pub async fn append_batches(
     // Must be expressible in commit metadata (Avro JSON) before fencing.
     arrow_schema_to_avro_json(&strip_meta_fields_from_schema(schema.as_ref()))?;
     let num_rows = ensure_rows_present(&batches)?;
+    crate::write::ensure_ordering_fields_present(table, &schema)?;
 
     // Deriving the keys is the validation; with configured key fields they do
     // not depend on the instant, so they are kept for the meta columns and the

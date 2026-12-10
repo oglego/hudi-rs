@@ -277,7 +277,7 @@ impl ConfigParser for HudiTableConfig {
                         .collect(),
                 )
             }),
-            Self::OrderingFields => get_result.and_then(|v| {
+            Self::OrderingFields => get_result.map(|v| {
                 // Java filters empties after the split; keeping [""] would make
                 // an empty property look like a configured ordering field and
                 // engage event-time merging with nothing to order by.
@@ -287,12 +287,7 @@ impl ConfigParser for HudiTableConfig {
                     .filter(|f| !f.is_empty())
                     .map(str::to_string)
                     .collect();
-                if fields.len() > 1 {
-                    return Err(UnsupportedValue(format!(
-                        "Multiple ordering fields '{v}' are not yet supported"
-                    )));
-                }
-                Ok(HudiConfigValue::List(fields))
+                HudiConfigValue::List(fields)
             }),
             Self::PopulatesMetaFields => get_result
                 .and_then(|v| {
@@ -836,16 +831,15 @@ mod tests {
     }
 
     #[test]
-    fn test_ordering_fields_rejects_multiple() {
+    fn test_ordering_fields_accepts_multiple() {
         let hudi_configs = HudiConfigs::new(vec![
             (HudiTableConfig::PopulatesMetaFields.as_ref(), "true"),
-            (HudiTableConfig::OrderingFields.as_ref(), "ts,seq"),
+            (HudiTableConfig::OrderingFields.as_ref(), "ts, seq"),
         ]);
-        assert!(matches!(
-            hudi_configs
-                .get(HudiTableConfig::OrderingFields)
-                .unwrap_err(),
-            ConfigError::UnsupportedValue(_)
-        ));
+        let fields: Vec<String> = hudi_configs
+            .get(HudiTableConfig::OrderingFields)
+            .unwrap()
+            .into();
+        assert_eq!(fields, vec!["ts".to_string(), "seq".to_string()]);
     }
 }

@@ -20,7 +20,9 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::schema::delete::transform_delete_record_batch;
+use crate::schema::delete::{
+    transform_composite_delete_record_batch, transform_delete_record_batch,
+};
 use crate::util::arrow::nested_field;
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -125,10 +127,33 @@ impl RecordBatches {
     ) -> Result<RecordBatch> {
         let ordering_fields: Vec<String> =
             hudi_configs.get(HudiTableConfig::OrderingFields)?.into();
-        let ordering_field = &ordering_fields[0];
+        let ordering_field = ordering_fields.first().ok_or_else(|| {
+            CoreError::Config(crate::config::error::ConfigError::NotFound(
+                HudiTableConfig::OrderingFields.as_ref().to_string(),
+            ))
+        })?;
 
         if self.num_delete_rows == 0 {
             return Ok(RecordBatch::new_empty(SchemaRef::from(Schema::empty())));
+        }
+
+        if ordering_fields.len() > 1 {
+            let typed_fields = ordering_fields
+                .iter()
+                .map(|name| {
+                    nested_field(data_schema.fields(), name)
+                        .map(|f| (name.clone(), f.data_type().clone()))
+                        .ok_or_else(|| CoreError::Schema(format!("Column {name} not found")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let batches = self
+                .delete_batches
+                .iter()
+                .map(|(batch, instant_time)| {
+                    transform_composite_delete_record_batch(batch, instant_time, &typed_fields)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return concat_batches(&batches[0].schema(), &batches).map_err(CoreError::ArrowError);
         }
 
         let target_ordering_type =

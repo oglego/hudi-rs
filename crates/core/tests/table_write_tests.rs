@@ -5210,20 +5210,24 @@ async fn test_create_persists_timeline_zone_in_java_case() {
     );
 }
 
-/// Options that opening the table rejects fail create before anything is
-/// written.
+/// Multiple ordering fields are persisted and accepted when the created table
+/// is reopened.
 #[tokio::test]
-async fn test_create_rejects_unopenable_options_before_persisting() {
+async fn test_create_persists_multiple_ordering_fields() {
     let dir = tempdir().unwrap();
-    let error = Table::create(dir.path().to_str().unwrap())
+    let table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
         .with_record_key_fields(["id"])
         .with_ordering_fields(["a", "b"])
         .create()
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("ordering"), "{error}");
-    assert!(!dir.path().join(".hoodie").exists());
+        .unwrap();
+    let fields: Vec<String> = table
+        .hudi_configs
+        .get(HudiTableConfig::OrderingFields)
+        .unwrap()
+        .into();
+    assert_eq!(fields, vec!["a".to_string(), "b".to_string()]);
 }
 
 /// Sequence numbers take Java's `{instant}_{partition}_{row}` form on both

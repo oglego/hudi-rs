@@ -66,6 +66,25 @@ pub(super) fn ensure_set_columns_updatable(table: &Table, updates: &RecordBatch)
     Ok(())
 }
 
+/// An event-time table's ordering fields must all exist in what it writes: a
+/// misspelled name would otherwise commit data that merges wrongly or cannot
+/// be read.
+pub(crate) fn ensure_ordering_fields_present(
+    table: &Table,
+    schema: &arrow::datatypes::Schema,
+) -> Result<()> {
+    for field in event_time_ordering_fields(&table.hudi_configs)? {
+        if !MetaField::field_names_with_operation().contains(&field.as_str())
+            && crate::util::arrow::nested_field(schema.fields(), &field).is_none()
+        {
+            return Err(CoreError::Schema(format!(
+                "ordering field '{field}' is not in the write batch schema"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pre-fence input validation shared by write verbs: batches must agree with
 /// each other and (when the table already has data) with the table schema, and
 /// must contain at least one row, all checked BEFORE an instant is fenced so
@@ -89,6 +108,7 @@ pub(super) async fn validate_write_input(
     crate::write::append::arrow_schema_to_avro_json(
         &crate::write::append::strip_meta_fields_from_schema(&first),
     )?;
+    ensure_ordering_fields_present(table, &first)?;
     for batch in &batches[1..] {
         if crate::write::align_batch_to_schema(batch, &first).is_none() {
             return Err(CoreError::Schema(format!(

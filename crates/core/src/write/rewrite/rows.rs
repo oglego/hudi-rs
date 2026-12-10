@@ -395,6 +395,19 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
     string_values(batch, field)
 }
 
+/// Compares rows on each ordering field in turn, until one differs.
+pub(super) fn compare_ordering(
+    comparators: &[arrow_ord::ord::DynComparator],
+    left: usize,
+    right: usize,
+) -> std::cmp::Ordering {
+    comparators
+        .iter()
+        .map(|compare| compare(left, right))
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// Keep the final occurrence of each key, in original relative order.
 /// Deduplicate a write batch by record key.
 ///
@@ -423,7 +436,11 @@ fn winner_rows<'a>(
     // fields compare lexicographically (first field breaks ties via the next).
     let columns = ordering_fields
         .iter()
-        .map(|name| nested_column(batch, name))
+        .map(|name| {
+            nested_column(batch, name)?
+                .map(crate::record::null_ordering_as_default)
+                .transpose()
+        })
         .collect::<Result<Vec<_>>>()?;
     let comparators = columns
         .iter()
@@ -445,12 +462,8 @@ fn winner_rows<'a>(
             }
             std::collections::hash_map::Entry::Occupied(mut winner) => {
                 let existing = *winner.get();
-                let keep_new = comparators
-                    .iter()
-                    .map(|cmp| cmp(index as usize, existing as usize))
-                    .find(|ordering| *ordering != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Greater)
-                    != std::cmp::Ordering::Less;
+                let keep_new =
+                    compare_ordering(&comparators, index as usize, existing as usize).is_ge();
                 if keep_new {
                     winner.insert(index);
                 }
